@@ -26,6 +26,8 @@ impl PoolAllocator for Allocator {
 
 static_pool! {
     static STATIC_POOL: Pool<Allocator> = Pool::new(1024, Allocator);
+    #[thread_cache(32)]
+    static CACHED_POOL: Pool<Allocator> = Pool::new(1024, Allocator);
     static TLS_POOL: LocalPool<Allocator> =
         const { LocalPool::new_const(1024, Allocator) };
 }
@@ -41,6 +43,12 @@ fn allocate(c: &mut Criterion) {
     c.bench_function("opool_static", |b| {
         b.iter(|| {
             let obj = black_box(STATIC_POOL.get());
+            black_box(obj.capacity())
+        });
+    });
+    c.bench_function("opool_static_cached", |b| {
+        b.iter(|| {
+            let obj = black_box(CACHED_POOL.get());
             black_box(obj.capacity())
         });
     });
@@ -72,6 +80,14 @@ fn allocate_multi(c: &mut Criterion) {
         b.iter(|| {
             (0..8192).into_par_iter().for_each(|_i| {
                 let obj = black_box(pool.get());
+                black_box(obj.capacity());
+            });
+        });
+    });
+    c.bench_function("opool_static_cached_multi", |b| {
+        b.iter(|| {
+            (0..8192).into_par_iter().for_each(|_i| {
+                let obj = black_box(CACHED_POOL.get());
                 black_box(obj.capacity());
             });
         });

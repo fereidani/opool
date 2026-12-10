@@ -1,8 +1,9 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
+    cell::UnsafeCell,
     fmt,
     marker::PhantomData,
-    ptr,
+    mem, ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
@@ -23,12 +24,25 @@ pub type ThreadLocalGuard<S> = Guard<LocalItem<S>, LocalHandle<S>>;
 
 /// A type, usually declared with [`static_pool!`](crate::static_pool), that
 /// names a process-wide [`Pool`].
-pub trait StaticPool: 'static {
+pub trait StaticPool: Sized + 'static {
     /// The allocator of the pool.
     type Allocator: PoolAllocator;
 
     /// Returns the pool, initializing it on first use.
     fn pool() -> &'static Pool<Self::Allocator>;
+
+    /// Runs `f` with the calling thread's [`ThreadCache`] for this pool.
+    ///
+    /// Returns `None` when the pool has no thread cache, which is the
+    /// default, or when the cache was already destroyed during thread exit.
+    #[inline(always)]
+    fn with_cache<R, F>(f: F) -> Option<R>
+    where
+        F: FnOnce(&ThreadCache<Self>) -> R,
+    {
+        drop(f);
+        None
+    }
 }
 
 /// A type, usually declared with [`static_pool!`](crate::static_pool), that
@@ -58,19 +72,23 @@ impl<S: StaticPool> StaticHandle<S> {
     #[inline]
     #[must_use]
     pub fn get() -> StaticGuard<S> {
-        Guard::new(S::pool().take(), Self(PhantomData))
+        let cached = S::with_cache(ThreadCache::pop).flatten();
+        let obj = cached.unwrap_or_else(|| S::pool().take());
+        Guard::new(obj, Self(PhantomData))
     }
 
     /// Gets a stored object, or `None` if the pool is empty.
     #[inline]
     #[must_use]
     pub fn try_get() -> Option<StaticGuard<S>> {
-        S::pool()
-            .try_take()
+        S::with_cache(ThreadCache::pop)
+            .flatten()
+            .or_else(|| S::pool().try_take())
             .map(|obj| Guard::new(obj, Self(PhantomData)))
     }
 
-    /// Returns the number of stored objects ready to be reused.
+    /// Returns the number of objects stored in the shared pool, excluding
+    /// objects held by thread caches.
     #[inline]
     #[must_use]
     pub fn len() -> usize {
@@ -88,7 +106,123 @@ impl<S: StaticPool> StaticHandle<S> {
 impl<S: StaticPool> Recycle<StaticItem<S>> for StaticHandle<S> {
     #[inline(always)]
     fn recycle(&self, obj: StaticItem<S>) {
-        S::pool().put(obj);
+        let mut slot = Some(obj);
+        // The cache claims the object only if it has room; otherwise, or
+        // without a cache, it goes to the shared pool.
+        let _ = S::with_cache(|cache| cache.put(&mut slot));
+        if let Some(obj) = slot {
+            S::pool().put(obj);
+        }
+    }
+}
+
+/// A per-thread cache in front of a [`StaticPool`].
+///
+/// Declared with `#[thread_cache(N)]` in [`static_pool!`](crate::static_pool).
+/// Each thread keeps up to `N` prepared objects of its own, so most gets and
+/// returns never touch the shared queue. Objects that do not fit go to the
+/// shared pool, and a thread's cached objects return to the shared pool when
+/// the thread exits.
+pub struct ThreadCache<S: StaticPool> {
+    // Only accessed through `with_storage`.
+    storage: UnsafeCell<Vec<StaticItem<S>>>,
+    capacity: usize,
+}
+
+impl<S: StaticPool> ThreadCache<S> {
+    /// Creates an empty cache holding up to `capacity` objects.
+    #[must_use]
+    pub const fn new(capacity: usize) -> Self {
+        Self {
+            storage: UnsafeCell::new(Vec::new()),
+            capacity,
+        }
+    }
+
+    /// Returns the number of objects cached by the calling thread.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.with_storage(|storage| storage.len())
+    }
+
+    /// Returns `true` if the calling thread caches no object.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the maximum number of objects the cache holds.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline(always)]
+    fn pop(&self) -> Option<StaticItem<S>> {
+        self.with_storage(Vec::pop)
+    }
+
+    /// Takes the object out of `slot` and caches it if there is room.
+    #[inline(always)]
+    fn put(&self, slot: &mut Option<StaticItem<S>>) {
+        if self.len() >= self.capacity {
+            return;
+        }
+        let Some(obj) = slot.take() else {
+            return;
+        };
+        let pool = S::pool();
+        let Some(obj) = pool.prepare(obj) else {
+            return;
+        };
+        // `prepare` may have used the cache, so check for room again. A
+        // rejected object goes to the shared pool after the borrow ends.
+        let capacity = self.capacity;
+        let rejected = self.with_storage(|storage| {
+            if storage.len() < capacity {
+                storage.push(obj);
+                None
+            } else {
+                Some(obj)
+            }
+        });
+        if let Some(obj) = rejected {
+            pool.store(obj);
+        }
+    }
+
+    /// Runs `f` with exclusive access to the storage.
+    ///
+    /// `f` must not run allocator hooks or object destructors, which could
+    /// use the cache again while the exclusive borrow is alive.
+    #[inline(always)]
+    fn with_storage<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<StaticItem<S>>) -> R,
+    ) -> R {
+        // SAFETY: `ThreadCache` is not `Sync`, so only the owning thread can
+        // reach the storage, and every caller passes an `f` that runs no
+        // code able to reach this cache, so this borrow is never aliased.
+        f(unsafe { &mut *self.storage.get() })
+    }
+}
+
+impl<S: StaticPool> Drop for ThreadCache<S> {
+    fn drop(&mut self) {
+        let cached = mem::take(self.storage.get_mut());
+        let pool = S::pool();
+        for obj in cached {
+            pool.store(obj);
+        }
+    }
+}
+
+impl<S: StaticPool> fmt::Debug for ThreadCache<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadCache")
+            .field("len", &self.len())
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
     }
 }
 
@@ -250,7 +384,9 @@ impl<P: PoolAllocator> fmt::Debug for LazyPool<P> {
 /// declared type picks the storage:
 ///
 /// - `Pool<A>`: one lock-free pool for the whole process, built on first use.
-///   Guards are [`StaticGuard`]s and may move between threads.
+///   Guards are [`StaticGuard`]s and may move between threads. Add
+///   `#[thread_cache(N)]` to give every thread a [`ThreadCache`] of `N` objects
+///   in front of the shared pool; this removes most contention but needs `std`.
 /// - `LocalPool<A>`: one pool per thread in a `std::thread_local!`, so the
 ///   calling crate needs `std`. Guards are [`ThreadLocalGuard`]s and stay on
 ///   their thread. Write the initializer as `const { ... }` with
@@ -265,6 +401,9 @@ impl<P: PoolAllocator> fmt::Debug for LazyPool<P> {
 /// static_pool! {
 ///     /// Buffers shared by every thread.
 ///     pub static SHARED: Pool<Buffers> = Pool::new(64, Buffers::new());
+///     /// Shared buffers with a per-thread cache of 8 objects.
+///     #[thread_cache(8)]
+///     pub static CACHED: Pool<Buffers> = Pool::new(256, Buffers::new());
 ///     /// Buffers private to each thread.
 ///     pub static LOCAL: LocalPool<Buffers> =
 ///         const { LocalPool::new_const(64, Buffers::new()) };
@@ -273,11 +412,22 @@ impl<P: PoolAllocator> fmt::Debug for LazyPool<P> {
 /// let mut buf = SHARED.get();
 /// buf.extend_from_slice(b"hello");
 /// assert_eq!(size_of_val(&buf), size_of::<Vec<u8>>());
+/// drop(CACHED.get()); // kept in this thread's cache
+/// assert_eq!(CACHED.len(), 0);
 /// drop(LOCAL.get());
 /// assert_eq!(LOCAL.len(), 1);
 /// ```
 ///
-/// Guards of a `LocalPool` cannot leave their thread:
+/// Only a shared `Pool` can have a thread cache, and guards of a
+/// `LocalPool` cannot leave their thread:
+///
+/// ```compile_fail
+/// # use opool::{static_pool, DefaultAllocator as D, LocalPool};
+/// static_pool! {
+///     #[thread_cache(4)]
+///     static N: LocalPool<D<u32>> = LocalPool::new(4, D::new());
+/// }
+/// ```
 ///
 /// ```compile_fail
 /// # use opool::{static_pool, DefaultAllocator as D, LocalPool};
@@ -291,7 +441,10 @@ impl<P: PoolAllocator> fmt::Debug for LazyPool<P> {
 macro_rules! static_pool {
     () => {};
 
-    // Collect attributes before dispatching on the declared type.
+    // Collect attributes, pulling out `#[thread_cache(N)]` wherever it is.
+    (@scan [$($attrs:tt)*] #[thread_cache($cache:expr)] $($rest:tt)*) => {
+        $crate::static_pool!(@item [$($attrs)*] [$cache] $($rest)*);
+    };
     (@scan [$($attrs:tt)*] #[$attr:meta] $($rest:tt)*) => {
         $crate::static_pool!(@scan [$($attrs)* #[$attr]] $($rest)*);
     };
@@ -316,6 +469,41 @@ macro_rules! static_pool {
                 static POOL: $crate::LazyPool<$alloc> =
                     $crate::LazyPool::new();
                 POOL.get_or_init(|| $init)
+            }
+        }
+
+        $crate::static_pool!($($rest)*);
+    };
+
+    (
+        @item [$($attrs:tt)*] [$cache:expr]
+        $vis:vis static $name:ident : Pool<$alloc:ty> = $init:expr;
+        $($rest:tt)*
+    ) => {
+        $crate::__static_pool_marker!(
+            $($attrs)* $vis $name, StaticHandle, StaticGuard
+        );
+
+        impl $crate::StaticPool for $name {
+            type Allocator = $alloc;
+
+            #[inline(always)]
+            fn pool() -> &'static $crate::Pool<$alloc> {
+                static POOL: $crate::LazyPool<$alloc> =
+                    $crate::LazyPool::new();
+                POOL.get_or_init(|| $init)
+            }
+
+            #[inline(always)]
+            fn with_cache<R, F>(f: F) -> ::core::option::Option<R>
+            where
+                F: ::core::ops::FnOnce(&$crate::ThreadCache<Self>) -> R,
+            {
+                ::std::thread_local! {
+                    static CACHE: $crate::ThreadCache<$name> =
+                        const { $crate::ThreadCache::new($cache) };
+                }
+                CACHE.try_with(f).ok()
             }
         }
 
@@ -385,6 +573,11 @@ macro_rules! static_pool {
         $crate::static_pool!($($rest)*);
     };
 
+    (@item [$($attrs:tt)*] [$cache:expr] $($rest:tt)*) => {
+        ::core::compile_error!(
+            "`#[thread_cache]` applies only to `Pool` declarations"
+        );
+    };
     (@item $($rest:tt)*) => {
         ::core::compile_error!(
             "expected `static NAME: Pool<A> = ...;` or \

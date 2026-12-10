@@ -7,7 +7,7 @@ use std::{
 
 use opool::{
     Guard, LocalPool, Pool, PoolAllocator, StaticGuard, StaticPool,
-    ThreadLocalGuard, ThreadLocalPool, static_pool,
+    ThreadCache, ThreadLocalGuard, ThreadLocalPool, static_pool,
 };
 
 struct BoxAllocator;
@@ -63,6 +63,18 @@ static_pool! {
     static SHARED_LAZY: Pool<BoxAllocator> = counted_pool();
     static SHARED_ZERO: Pool<BoxAllocator> = Pool::new(0, BoxAllocator);
     static SHARED_FN: Pool<fn() -> Vec<u32>> = Pool::new(2, Vec::new);
+
+    #[thread_cache(2)]
+    static CACHED: Pool<BoxAllocator> = Pool::new(4, BoxAllocator);
+    /// Doc comments may come before the cache attribute.
+    #[thread_cache(2)]
+    static CACHED_OVERFLOW: Pool<BoxAllocator> = Pool::new(4, BoxAllocator);
+    #[thread_cache(4)]
+    static CACHED_EXIT: Pool<BoxAllocator> = Pool::new(8, BoxAllocator);
+    #[thread_cache(4)]
+    static CACHED_MOVE: Pool<BoxAllocator> = Pool::new(8, BoxAllocator);
+    #[thread_cache(4)]
+    static CACHED_VALIDATE: Pool<BufAllocator> = Pool::new(4, BufAllocator);
 
     static LOCAL: LocalPool<BoxAllocator> =
         const { LocalPool::new_const(4, BoxAllocator) };
@@ -227,4 +239,71 @@ fn local_pool_use_during_thread_teardown_does_not_panic() {
     })
     .join();
     assert!(joined.is_ok());
+}
+
+fn cached<S: StaticPool>() -> Option<usize> {
+    S::with_cache(ThreadCache::len)
+}
+
+#[test]
+fn cached_pool_keeps_returned_objects_in_the_thread() {
+    let mut guard = CACHED.get();
+    **guard = 42;
+    let addr = &raw const **guard;
+    drop(guard);
+    assert_eq!(cached::<CACHED>(), Some(1));
+    assert!(CACHED.is_empty());
+
+    let guard = CACHED.try_get();
+    assert!(
+        guard
+            .as_ref()
+            .is_some_and(|guard| &raw const ***guard == addr)
+    );
+    assert!(guard.is_some_and(|guard| **guard == 10));
+}
+
+#[test]
+fn cached_pool_overflows_into_the_shared_pool() {
+    let guards = [
+        CACHED_OVERFLOW.get(),
+        CACHED_OVERFLOW.get(),
+        CACHED_OVERFLOW.get(),
+    ];
+    drop(guards);
+    assert_eq!(cached::<CACHED_OVERFLOW>(), Some(2));
+    assert_eq!(CACHED_OVERFLOW.len(), 1);
+}
+
+#[test]
+fn cached_objects_return_to_the_shared_pool_on_thread_exit() {
+    let cached_in_thread = thread::spawn(|| {
+        drop([CACHED_EXIT.get(), CACHED_EXIT.get()]);
+        cached::<CACHED_EXIT>()
+    })
+    .join();
+    assert_eq!(cached_in_thread.ok().flatten(), Some(2));
+    assert_eq!(CACHED_EXIT.len(), 2);
+}
+
+#[test]
+fn cached_guard_returns_to_the_dropping_thread() {
+    let guard = CACHED_MOVE.get();
+    let in_other = thread::spawn(move || {
+        drop(guard);
+        cached::<CACHED_MOVE>()
+    })
+    .join();
+    assert_eq!(in_other.ok().flatten(), Some(1));
+    assert_eq!(cached::<CACHED_MOVE>(), Some(0));
+    assert_eq!(CACHED_MOVE.len(), 1);
+}
+
+#[test]
+fn cached_pool_drops_invalid_objects() {
+    let mut guard = CACHED_VALIDATE.get();
+    guard.reserve(BUF_CAPACITY * 4);
+    drop(guard);
+    assert_eq!(cached::<CACHED_VALIDATE>(), Some(0));
+    assert!(CACHED_VALIDATE.is_empty());
 }

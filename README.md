@@ -26,7 +26,7 @@ Opool is a high-performance Rust library that offers concurrent, local, and stat
 - **[`PoolAllocator`]**: creates, resets, and validates objects. Closures, function pointers, and [`DefaultAllocator`] implement it too.
 - **[`Pool`]**: a lock-free pool that can be shared between threads.
 - **[`LocalPool`]**: a single threaded pool without synchronization. It reuses the most recently returned object first, which keeps hot objects in cache.
-- **[`static_pool!`]**: declares a process-wide [`Pool`] or a per-thread [`LocalPool`] behind a zero-sized name.
+- **[`static_pool!`]**: declares a process-wide [`Pool`] or a per-thread [`LocalPool`] behind a zero-sized name. Add `#[thread_cache(N)]` to a static [`Pool`] to give each thread a cache of `N` objects in front of the shared queue.
 - **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`RefLocalGuard`], [`RcLocalGuard`], [`StaticGuard`], and [`ThreadLocalGuard`] are aliases for its variants.
 
 ## Usage
@@ -70,12 +70,13 @@ let detached: Vec<u32> = Guard::into_inner(numbers.get()); // never returned
 
 // Pools reachable from anywhere by name.
 static_pool! {
+    #[thread_cache(8)]
     pub static BUFFERS: Pool<BufAllocator> = Pool::new(64, BufAllocator);
     pub static SCRATCH: LocalPool<BufAllocator> =
         const { LocalPool::new_const(16, BufAllocator) };
 }
 
-let shared = BUFFERS.get(); // may move to other threads
+let shared = BUFFERS.get(); // may move to other threads; cached per thread
 let local = SCRATCH.get(); // stays on this thread, no synchronization
 assert_eq!(size_of_val(&shared), size_of::<Vec<u8>>());
 ```
