@@ -1,397 +1,201 @@
-use alloc::{fmt, sync::Arc};
-use core::{
-    hash::{Hash, Hasher},
-    mem::{MaybeUninit, forget},
-    ops::{Deref, DerefMut},
-    ptr,
-};
+use alloc::sync::Arc;
+use core::fmt;
 
 use crossbeam_queue::ArrayQueue;
 
-use crate::PoolAllocator;
+use crate::{Guard, PoolAllocator, Recycle};
 
-/// A struct representing an object pool.
+/// A guard borrowing its [`Pool`].
+pub type RefGuard<'a, P> = Guard<<P as PoolAllocator>::Item, &'a Pool<P>>;
+
+/// A guard holding an [`Arc`] to its [`Pool`].
+pub type RcGuard<P> = Guard<<P as PoolAllocator>::Item, Arc<Pool<P>>>;
+
+/// A lock-free object pool that can be shared between threads.
 ///
-/// This struct uses an allocator to create and manage objects, and stores them
-/// in an ArrayQueue.
-#[derive(Debug)]
-pub struct Pool<P: PoolAllocator<T>, T> {
+/// Objects are stored in a bounded lock-free queue. Getting an object pops a
+/// stored one or allocates a new one; dropping its guard validates, resets,
+/// and stores it again, or drops it when the pool is full.
+///
+/// The pool is `Send` and `Sync` only when its allocator and objects allow
+/// it:
+///
+/// ```compile_fail
+/// use std::rc::Rc;
+///
+/// let shared = Rc::new(0u32);
+/// let pool = opool::Pool::new(4, move || *shared);
+/// std::thread::spawn(move || drop(pool.get()));
+/// ```
+pub struct Pool<P: PoolAllocator> {
     allocator: P,
-    storage: ArrayQueue<T>,
+    // `None` for a zero capacity pool, which never stores objects.
+    storage: Option<ArrayQueue<P::Item>>,
 }
 
-impl<P: PoolAllocator<T>, T> Pool<P, T> {
-    /// Creates a new Pool with a given size and allocator.
+impl<P: PoolAllocator> Pool<P> {
+    /// Creates an empty pool that stores up to `capacity` objects.
     ///
-    /// This method immediately fills the pool with new objects created by the
-    /// allocator.
-    pub fn new_prefilled(pool_size: usize, allocator: P) -> Self {
-        let storage = ArrayQueue::new(pool_size);
-        for _ in 0..pool_size {
-            let _ = storage.push(allocator.allocate());
+    /// A `capacity` of zero disables pooling: every request allocates and
+    /// every returned object is dropped.
+    #[must_use]
+    pub fn new(capacity: usize, allocator: P) -> Self {
+        let storage = (capacity > 0).then(|| ArrayQueue::new(capacity));
+        Self { allocator, storage }
+    }
+
+    /// Creates a pool filled with `capacity` freshly allocated objects.
+    #[must_use]
+    pub fn new_prefilled(capacity: usize, allocator: P) -> Self {
+        let pool = Self::new(capacity, allocator);
+        if let Some(storage) = &pool.storage {
+            for _ in 0..capacity {
+                if storage.push(pool.allocator.allocate()).is_err() {
+                    break;
+                }
+            }
         }
-        Pool { allocator, storage }
+        pool
     }
 
-    /// Creates a new Object Pool with a given size and allocator.
-    ///
-    /// Unlike [`Self::new_prefilled`], this method does not immediately fill
-    /// the pool with objects.
-    pub fn new(pool_size: usize, allocator: P) -> Self {
-        let storage = ArrayQueue::new(pool_size);
-        Pool { allocator, storage }
-    }
-
-    /// Wraps the pool allocator with an atomic reference counter, enabling the
-    /// use of [`Self::get_rc`] to obtain pool-allocated objects that rely on
-    /// reference counted references instead of borrowed references.
+    /// Wraps the pool in an [`Arc`] to use [`Self::get_rc`].
+    #[must_use]
     pub fn to_rc(self) -> Arc<Self> {
         Arc::new(self)
     }
 
-    /// Attempts to get an object from the pool.
-    ///
-    /// If the pool is empty, None is returned.
-    pub fn try_get(&self) -> Option<RefGuard<'_, P, T>> {
-        self.storage.pop().map(|mut obj| {
-            self.allocator.reset(&mut obj);
-            RefGuard::new(obj, self)
-        })
+    /// Gets a stored object, or allocates one if the pool is empty.
+    #[inline]
+    pub fn get(&self) -> RefGuard<'_, P> {
+        Guard::new(self.take(), self)
     }
 
-    /// Gets an object from the pool.
-    ///
-    /// If the pool is empty, a new object is created using the allocator.
-    pub fn get(&'_ self) -> RefGuard<'_, P, T> {
-        match self.storage.pop() {
-            Some(mut obj) => {
-                self.allocator.reset(&mut obj);
-                RefGuard::new(obj, self)
-            }
-            None => RefGuard::new(self.allocator.allocate(), self),
-        }
+    /// Gets a stored object, or `None` if the pool is empty.
+    #[inline]
+    pub fn try_get(&self) -> Option<RefGuard<'_, P>> {
+        self.try_take().map(|obj| Guard::new(obj, self))
     }
 
-    /// Attempts to get an object from the pool that holds an arc reference to
-    /// the owning pool. Allocated objects are not as efficient as those
-    /// allocated by [`Self::get`] method but they are easier to move as
-    /// they are not limited by allocator lifetime directly.
-    ///
-    /// If the pool is empty, None is returned.
-    pub fn try_get_rc(self: Arc<Self>) -> Option<RcGuard<P, T>> {
-        self.storage.pop().map(|mut obj| {
-            self.allocator.reset(&mut obj);
-            RcGuard::new(obj, &self)
-        })
+    /// Like [`Self::get`], but the guard keeps the pool alive through an
+    /// [`Arc`] instead of borrowing it.
+    #[inline]
+    pub fn get_rc(self: &Arc<Self>) -> RcGuard<P> {
+        Guard::new(self.take(), Arc::clone(self))
     }
 
-    /// Gets an object from the pool that holds an arc reference to the owning
-    /// pool. Allocated objects are not as efficient as those allocated by
-    /// [`Self::get`] method but they are easier to move as they are not limited
-    /// by allocator lifetime directly.
-    ///
-    /// If the pool is empty, a new object is created using the allocator.
-    pub fn get_rc(self: Arc<Self>) -> RcGuard<P, T> {
-        match self.storage.pop() {
-            Some(mut obj) => {
-                self.allocator.reset(&mut obj);
-                RcGuard::new(obj, &self)
-            }
-            None => RcGuard::new(self.allocator.allocate(), &self),
-        }
+    /// Like [`Self::try_get`], but the guard keeps the pool alive through an
+    /// [`Arc`] instead of borrowing it.
+    #[inline]
+    pub fn try_get_rc(self: &Arc<Self>) -> Option<RcGuard<P>> {
+        self.try_take().map(|obj| Guard::new(obj, Arc::clone(self)))
     }
 
-    /// Gets the number of objects currently in the pool.
-    ///
-    /// Returns the length of the internal storage, indicating the number of
-    /// objects that are ready to be recycled from the pool.
+    /// Returns the allocator of the pool.
+    #[inline]
+    pub fn allocator(&self) -> &P {
+        &self.allocator
+    }
+
+    /// Returns the number of stored objects ready to be reused.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.storage.len()
+        self.storage.as_ref().map_or(0, ArrayQueue::len)
     }
 
-    /// Checks if the pool is empty.
-    ///
-    /// Returns `true` if there are no objects currently in the pool that are
-    /// ready to be recycled.
+    /// Returns `true` if no stored object is ready to be reused.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.storage.is_empty()
+        self.len() == 0
     }
 
-    /// Gets the capacity of the pool.
-    ///
-    /// Returns the maximum number of objects that the pool can hold. This does
-    /// not indicate the maximum number of objects that can be allocated,
-    /// but maximum objects that can be stored and recycled from the pool.
+    /// Returns the maximum number of objects the pool stores.
+    #[inline]
     pub fn capacity(&self) -> usize {
-        self.storage.capacity()
-    }
-}
-
-/// A struct representing a guard over an object in the pool.
-///
-/// This struct ensures that the object is returned to the pool when it is
-/// dropped.
-pub struct RefGuard<'a, P: PoolAllocator<T>, T> {
-    obj: MaybeUninit<T>,
-    pool: &'a Pool<P, T>,
-}
-
-impl<'a, P: PoolAllocator<T>, T> RefGuard<'a, P, T> {
-    /// Creates a new Guard for an object and a reference to the pool it
-    /// belongs to.
-    fn new(obj: T, pool: &'a Pool<P, T>) -> Self {
-        RefGuard {
-            obj: MaybeUninit::new(obj),
-            pool,
-        }
+        self.storage.as_ref().map_or(0, ArrayQueue::capacity)
     }
 
-    /// Consumes the guard and returns the object, without returning it to the
-    /// pool.
+    /// Drops every stored object.
     ///
-    /// This method should be used with caution, as it leads to objects not
-    /// being returned to the pool.
-    pub fn into_inner(self) -> T {
-        let obj = unsafe { self.obj.as_ptr().read() };
-        forget(self);
-        obj
-    }
-}
-
-impl<'a, P: PoolAllocator<T>, T> Deref for RefGuard<'a, P, T> {
-    type Target = T;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.obj.as_ptr() }
-    }
-}
-
-impl<'a, P: PoolAllocator<T>, T> DerefMut for RefGuard<'a, P, T> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.obj.as_mut_ptr() }
-    }
-}
-
-/// Implementation of the Drop trait for Guard.
-///
-/// This ensures that the object is returned to the pool when the guard is
-/// dropped, unless the object fails validation.
-impl<'a, P: PoolAllocator<T>, T> Drop for RefGuard<'a, P, T> {
-    fn drop(&mut self) {
-        if self.pool.allocator.is_valid(self.deref()) {
-            let _ = self
-                .pool
-                .storage
-                .push(unsafe { self.obj.as_mut_ptr().read() });
-        } else {
-            unsafe {
-                ptr::drop_in_place(self.obj.as_mut_ptr());
+    /// Objects returned concurrently while clearing may remain stored.
+    pub fn clear(&self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        for _ in 0..storage.capacity() {
+            if storage.pop().is_none() {
+                break;
             }
         }
     }
-}
 
-impl<'a, P: PoolAllocator<T>, T: Hash> Hash for RefGuard<'a, P, T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
-    }
-}
-impl<'a, P: PoolAllocator<T>, T: fmt::Display> fmt::Display for RefGuard<'a, P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&**self, f)
-    }
-}
-impl<'a, P: PoolAllocator<T>, T: fmt::Debug> fmt::Debug for RefGuard<'a, P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-impl<'a, P: PoolAllocator<T>, T> fmt::Pointer for RefGuard<'a, P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Pointer::fmt(&(&**self as *const T), f)
-    }
-}
-impl<'a, P: PoolAllocator<T>, T: PartialEq> PartialEq for RefGuard<'a, P, T> {
-    #[inline]
-    fn eq(&self, other: &RefGuard<'a, P, T>) -> bool {
-        self.deref().eq(other)
-    }
-}
-impl<'a, P: PoolAllocator<T>, T: Eq> Eq for RefGuard<'a, P, T> {}
-impl<'a, P: PoolAllocator<T>, T: PartialOrd> PartialOrd for RefGuard<'a, P, T> {
-    #[inline]
-    fn partial_cmp(&self, other: &RefGuard<'a, P, T>) -> Option<core::cmp::Ordering> {
-        (**self).partial_cmp(&**other)
-    }
-    #[inline]
-    fn lt(&self, other: &RefGuard<'a, P, T>) -> bool {
-        **self < **other
-    }
-    #[inline]
-    fn le(&self, other: &RefGuard<'a, P, T>) -> bool {
-        **self <= **other
-    }
-    #[inline]
-    fn gt(&self, other: &RefGuard<'a, P, T>) -> bool {
-        **self > **other
-    }
-    #[inline]
-    fn ge(&self, other: &RefGuard<'a, P, T>) -> bool {
-        **self >= **other
-    }
-}
-impl<'a, P: PoolAllocator<T>, T: Ord> Ord for RefGuard<'a, P, T> {
-    #[inline]
-    fn cmp(&self, other: &RefGuard<'a, P, T>) -> core::cmp::Ordering {
-        (**self).cmp(&**other)
-    }
-}
-impl<'a, P: PoolAllocator<T>, T> core::borrow::Borrow<T> for RefGuard<'a, P, T> {
     #[inline(always)]
-    fn borrow(&self) -> &T {
-        self
-    }
-}
-impl<'a, P: PoolAllocator<T>, T> AsRef<T> for RefGuard<'a, P, T> {
-    #[inline(always)]
-    fn as_ref(&self) -> &T {
-        self
-    }
-}
-
-/// A struct representing a guard over an object in the pool.
-///
-/// This struct ensures that the object is returned to the pool when it is
-/// dropped.
-pub struct RcGuard<P: PoolAllocator<T>, T> {
-    obj: MaybeUninit<T>,
-    pool: Arc<Pool<P, T>>,
-}
-
-impl<P: PoolAllocator<T>, T> RcGuard<P, T> {
-    /// Creates a new Guard for an object and a reference to the pool it
-    /// belongs to.
-    fn new(obj: T, pool: &Arc<Pool<P, T>>) -> Self {
-        Self {
-            obj: MaybeUninit::new(obj),
-            pool: pool.clone(),
+    pub(crate) fn take(&self) -> P::Item {
+        match self.try_take() {
+            Some(obj) => obj,
+            None => self.allocator.allocate(),
         }
     }
 
-    /// Consumes the guard and returns the object, without returning it to the
-    /// pool.
-    ///
-    /// This method should be used with caution, as it leads to objects not
-    /// being returned to the pool.
-    pub fn into_inner(mut self) -> T {
-        let obj = unsafe { self.obj.as_ptr().read() };
-        // Drop the arc reference
-        unsafe { ptr::drop_in_place(&mut self.pool) }
-        forget(self);
-        obj
+    #[inline(always)]
+    pub(crate) fn try_take(&self) -> Option<P::Item> {
+        self.storage.as_ref()?.pop()
     }
-}
 
-impl<P: PoolAllocator<T>, T> Deref for RcGuard<P, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.obj.as_ptr() }
+    /// Validates, resets, and stores `obj`, or drops it.
+    #[inline(always)]
+    pub(crate) fn put(&self, obj: P::Item) {
+        // Skip the reset when the object cannot be stored anyway.
+        if self.storage.as_ref().is_none_or(ArrayQueue::is_full) {
+            return;
+        }
+        if let Some(obj) = self.prepare(obj) {
+            self.store(obj);
+        }
     }
-}
 
-impl<P: PoolAllocator<T>, T> DerefMut for RcGuard<P, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.obj.as_mut_ptr() }
+    /// Validates and resets a returned object, or drops it and returns
+    /// `None` if it is invalid.
+    #[inline(always)]
+    pub(crate) fn prepare(&self, mut obj: P::Item) -> Option<P::Item> {
+        if !self.allocator.is_valid(&obj) {
+            return None;
+        }
+        self.allocator.reset(&mut obj);
+        Some(obj)
     }
-}
 
-/// Implementation of the Drop trait for Guard.
-///
-/// This ensures that the object is returned to the pool when the guard is
-/// dropped, unless the object fails validation.
-impl<P: PoolAllocator<T>, T> Drop for RcGuard<P, T> {
-    fn drop(&mut self) {
-        if self.pool.allocator.is_valid(self.deref()) {
-            let _ = self
-                .pool
-                .storage
-                .push(unsafe { self.obj.as_mut_ptr().read() });
-        } else {
-            unsafe {
-                ptr::drop_in_place(self.obj.as_mut_ptr());
-            }
+    /// Stores an already prepared object, or drops it if the pool is full.
+    #[inline(always)]
+    pub(crate) fn store(&self, obj: P::Item) {
+        // A full pool rejects the object; dropping it is the intended
+        // overflow behavior.
+        if let Some(Err(rejected)) =
+            self.storage.as_ref().map(|storage| storage.push(obj))
+        {
+            drop(rejected);
         }
     }
 }
 
-impl<P: PoolAllocator<T>, T: Hash> Hash for RcGuard<P, T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
-    }
-}
-impl<P: PoolAllocator<T>, T: fmt::Display> fmt::Display for RcGuard<P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&**self, f)
-    }
-}
-impl<P: PoolAllocator<T>, T: fmt::Debug> fmt::Debug for RcGuard<P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-impl<P: PoolAllocator<T>, T> fmt::Pointer for RcGuard<P, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Pointer::fmt(&(&**self as *const T), f)
-    }
-}
-impl<P: PoolAllocator<T>, T: PartialEq> PartialEq for RcGuard<P, T> {
-    #[inline]
-    fn eq(&self, other: &RcGuard<P, T>) -> bool {
-        self.deref().eq(other)
-    }
-}
-impl<P: PoolAllocator<T>, T: Eq> Eq for RcGuard<P, T> {}
-impl<P: PoolAllocator<T>, T: PartialOrd> PartialOrd for RcGuard<P, T> {
-    #[inline]
-    fn partial_cmp(&self, other: &RcGuard<P, T>) -> Option<core::cmp::Ordering> {
-        (**self).partial_cmp(&**other)
-    }
-    #[inline]
-    fn lt(&self, other: &RcGuard<P, T>) -> bool {
-        **self < **other
-    }
-    #[inline]
-    fn le(&self, other: &RcGuard<P, T>) -> bool {
-        **self <= **other
-    }
-    #[inline]
-    fn gt(&self, other: &RcGuard<P, T>) -> bool {
-        **self > **other
-    }
-    #[inline]
-    fn ge(&self, other: &RcGuard<P, T>) -> bool {
-        **self >= **other
-    }
-}
-impl<P: PoolAllocator<T>, T: Ord> Ord for RcGuard<P, T> {
-    #[inline]
-    fn cmp(&self, other: &RcGuard<P, T>) -> core::cmp::Ordering {
-        (**self).cmp(&**other)
-    }
-}
-impl<P: PoolAllocator<T>, T> core::borrow::Borrow<T> for RcGuard<P, T> {
+impl<P: PoolAllocator> Recycle<P::Item> for &Pool<P> {
     #[inline(always)]
-    fn borrow(&self) -> &T {
-        self
+    fn recycle(&self, obj: P::Item) {
+        self.put(obj);
     }
 }
-impl<P: PoolAllocator<T>, T> AsRef<T> for RcGuard<P, T> {
+
+impl<P: PoolAllocator> Recycle<P::Item> for Arc<Pool<P>> {
     #[inline(always)]
-    fn as_ref(&self) -> &T {
-        self
+    fn recycle(&self, obj: P::Item) {
+        self.put(obj);
+    }
+}
+
+impl<P: PoolAllocator> fmt::Debug for Pool<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("len", &self.len())
+            .field("capacity", &self.capacity())
+            .finish_non_exhaustive()
     }
 }

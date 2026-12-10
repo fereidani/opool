@@ -11,65 +11,64 @@
 [doc-badge]: https://img.shields.io/docsrs/opool?style=for-the-badge
 [doc-url]: https://docs.rs/opool
 
-Opool is a high-performance Rust library that offers a concurrent and local object pool implementation. It aims to provide efficiency and flexibility, enabling you to manage the lifecycle of your objects and reuse them to minimize allocation overhead. Opool supports `no_std` with alloc available.
+Opool is a high-performance Rust library that offers concurrent and local object pools. It manages the lifecycle of your objects and reuses them to minimize allocation overhead. Opool supports `no_std` with `alloc` available.
 
 ## Why Use Opool
 
-- Superior Performance: Opool outperforms alternatives due to its design choices, particularly its utilization of the [`PoolAllocator`], which facilitates function inlining by the compiler. This results in better-executing code by reducing unnecessary function calls and jumps.
-- Lock-Free Design: Opool operates without any mutexes, ensuring a lock-free implementation. It minimizes reliance on operating system syscalls, apart from those provided by the alloc crate, further enhancing performance.
-- Enhanced Compatibility: Opool supports `no_std` environments with the availability of alloc, making it suitable for a wide range of Rust projects.
-- Comprehensive Interface: Opool provides a complete interface that automates object allocation, cleanup, and verification for your object pool. You no longer need to manually clean up pool-allocated data, and you can optionally provide a related [`PoolAllocator::reset`] function to clean the object upon automatic collection.
-- Reference Counted References: Opool supports reference-counted references, although it is recommended to use static references whenever possible. This feature simplifies the lifetimes of your Rust code, particularly in specific scenarios.
+- Performance: the [`PoolAllocator`] trait is statically dispatched, so allocation, reset, and validation are inlined into the pool's fast paths.
+- Lock-free design: [`Pool`] uses a lock-free queue and [`LocalPool`] needs no synchronization at all. Neither takes a lock.
+- `no_std` support: only `alloc` is required. Disable the default `std` feature to build on bare-metal targets.
+- Automatic cleanup: guards return objects to their pool when dropped. The pool validates each returned object with [`PoolAllocator::is_valid`] and cleans it with [`PoolAllocator::reset`] before reusing it.
 
 ## Structures
 
-- **[`PoolAllocator`] Trait**: This trait defines the interface for a pool allocator. It includes methods for allocating, resetting, and validating objects. The resetting and validating functions are optional.
-- **[`Pool`] Struct**: This struct represents an object pool. It uses an ArrayQueue for storage and a PoolAllocator for object management.
-- **[`LocalPool`] Struct**: This struct represents a thread-local object pool, restricted to use within the current thread. It utilizes a VecDeque for storage and a PoolAllocator for object management.
-- **[`RefGuard`], [`RcGuard`], [`RefLocalGuard`] and [`RcLocalGuard`] Structs**: These structs are smart pointers that automatically return the object to the pool when they are dropped. They also provide methods for accessing the underlying object.
+- **[`PoolAllocator`]**: creates, resets, and validates objects. Closures, function pointers, and [`DefaultAllocator`] implement it too.
+- **[`Pool`]**: a lock-free pool that can be shared between threads.
+- **[`LocalPool`]**: a single threaded pool without synchronization. It reuses the most recently returned object first, which keeps hot objects in cache.
+- **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`RefLocalGuard`], and [`RcLocalGuard`] are aliases for its variants.
 
 ## Usage
 
-First, define your allocator by implementing the [`PoolAllocator`] trait. This involves providing a [`PoolAllocator::allocate`] method to create new objects and optionally a [`PoolAllocator::reset`] method to reset objects to their initial state and a [`PoolAllocator::is_valid`] method to check if an object is still valid for pushing back into the pool.
-
-Then, create a [`Pool`] or [`LocalPool`] with your allocator. You can use the `new` method to create an empty pool or the `new_prefilled` method to create a pool that is initially filled with a certain number of objects.
-
-To get an object from the pool, use the `get` method. This will return a `RefGuard` or `RcGuard` depending on whether you called `get` or `get_rc`. These guards automatically return the object to the pool when they are dropped.
-
-To use `get_rc` you need to convert the pool to reference counted flavor by calling `to_rc` on it.
-
-Here is an example:
+Implement [`PoolAllocator`] for your object type, or pass a closure:
 
 ```rust
-use opool::{Pool, PoolAllocator};
-struct MyAllocator;
+use opool::{Guard, LocalPool, Pool, PoolAllocator};
 
-const BUF_SIZE: usize = 1024 * 8;
-impl PoolAllocator<Vec<u8>> for MyAllocator {
-    #[inline]
+const BUF_SIZE: usize = 8 * 1024;
+
+pub struct BufAllocator;
+
+impl PoolAllocator for BufAllocator {
+    type Item = Vec<u8>;
+
     fn allocate(&self) -> Vec<u8> {
-        vec![0; BUF_SIZE]
+        Vec::with_capacity(BUF_SIZE)
     }
 
-    /// OPTIONAL METHODS:
-
-    #[inline]
-    fn reset(&self, _obj: &mut Vec<u8>) {
-        // Optionally you can clear or zero object fields here
+    /// Optional: cleans an object before it is stored for reuse.
+    fn reset(&self, obj: &mut Vec<u8>) {
+        obj.clear();
     }
 
-    #[inline]
+    /// Optional: rejects objects that should not be reused.
     fn is_valid(&self, obj: &Vec<u8>) -> bool {
-        // you can optionally is_valid if object is good to be pushed back to the pool
         obj.capacity() == BUF_SIZE
     }
 }
 
-let pool = Pool::new(64, MyAllocator);
-let obj = pool.get();
-// Use the object, and it will be automatically recycled after its lifetime ends.
+// A pool owned by a variable.
+let pool = Pool::new(64, BufAllocator);
+let mut buf = pool.get();
+buf.extend_from_slice(b"hello");
+drop(buf); // validated, reset, and stored for reuse
+
+// Closures are allocators too.
+let numbers = LocalPool::new(16, || Vec::<u32>::with_capacity(32));
+let detached: Vec<u32> = Guard::into_inner(numbers.get()); // never returned
 
 ```
+
+Pools store up to `capacity` objects; objects beyond that are allocated on demand and dropped on return. A capacity of zero disables pooling. Use `get_rc` on a pool wrapped in [`Arc`](alloc::sync::Arc) or [`Rc`](alloc::rc::Rc) for guards that keep the pool alive instead of borrowing it.
 
 ## Installation
 
@@ -77,7 +76,14 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-opool = "0.1"
+opool = "0.3"
+```
+
+For `no_std` targets, disable the default features:
+
+```toml
+[dependencies]
+opool = { version = "0.3", default-features = false }
 ```
 
 ## License
