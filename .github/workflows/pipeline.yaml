@@ -17,7 +17,7 @@ jobs:
     name: "Cargo Format"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install nightly toolchain
         run: rustup toolchain install nightly --component rustfmt
       - name: Check formatting
@@ -26,16 +26,27 @@ jobs:
     name: "Cargo Clippy"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install Clippy
         run: rustup component add clippy
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Run Clippy (No Default Features)
+        run: cargo clippy --no-default-features -- -D warnings
+  cargo_doc:
+    name: "Cargo Doc"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build documentation
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
   cargo_test:
     name: "Cargo Test"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Build
         run: cargo build --verbose
       - name: Test with Cargo
@@ -45,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [cargo_test]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Build
         run: cargo build --release --verbose
       - name: Test with Cargo (Release)
@@ -55,17 +66,36 @@ jobs:
     runs-on: ubuntu-latest
     needs: [cargo_test_release]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Build
         run: cargo build --no-default-features --verbose
       - name: Test with Cargo (No Default Features)
         run: cargo test --no-default-features --verbose
+  no_std_build:
+    name: "no_std Build"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bare-metal target
+        run: rustup target add thumbv7em-none-eabihf
+      - name: Build without std
+        run: cargo build --no-default-features --target thumbv7em-none-eabihf
+  msrv:
+    name: "MSRV"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install minimum supported toolchain
+        run: rustup toolchain install 1.85.0
+      # Only the library: dev-dependencies may need a newer toolchain.
+      - name: Check library
+        run: cargo +1.85.0 check --lib
   miri_test:
     name: "Miri Test"
     runs-on: ubuntu-latest
     needs: [cargo_test_release]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install Miri
         run: |
           rustup toolchain install nightly --component miri
@@ -80,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [miri_test]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install Miri
         run: |
           rustup toolchain install nightly --component miri
