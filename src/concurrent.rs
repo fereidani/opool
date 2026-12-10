@@ -20,9 +20,6 @@ pub struct Pool<P: PoolAllocator<T>, T> {
     storage: ArrayQueue<T>,
 }
 
-// If T is Send it is safe to move object pool between threads
-unsafe impl<P: PoolAllocator<T>, T: Send> Send for Pool<P, T> {}
-
 impl<P: PoolAllocator<T>, T> Pool<P, T> {
     /// Creates a new Pool with a given size and allocator.
     ///
