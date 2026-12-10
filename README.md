@@ -16,7 +16,7 @@ Opool is a high-performance Rust library that offers concurrent, local, and stat
 ## Why Use Opool
 
 - Performance: the [`PoolAllocator`] trait is statically dispatched, so allocation, reset, and validation are inlined into the pool's fast paths.
-- Lock-free design: [`Pool`] uses a lock-free queue and [`LocalPool`] needs no synchronization at all. Neither takes a lock.
+- Lock-free design: [`Pool`] and [`ShardedPool`] use lock-free queues and [`LocalPool`] needs no synchronization at all. None of them takes a lock.
 - `no_std` support: only `alloc` is required. Disable the default `std` feature to build on bare-metal targets.
 - Automatic cleanup: guards return objects to their pool when dropped. The pool validates each returned object with [`PoolAllocator::is_valid`] and cleans it with [`PoolAllocator::reset`] before reusing it.
 - Static pools: [`static_pool!`] declares pools reachable from anywhere by name. Their guards carry no pointer to the pool and have a `'static` lifetime.
@@ -25,9 +25,10 @@ Opool is a high-performance Rust library that offers concurrent, local, and stat
 
 - **[`PoolAllocator`]**: creates, resets, and validates objects. Closures, function pointers, and [`DefaultAllocator`] implement it too.
 - **[`Pool`]**: a lock-free pool that can be shared between threads.
+- **[`ShardedPool`]**: a lock-free pool split into per-thread shards, for pools that many threads use at once. Needs the `std` feature.
 - **[`LocalPool`]**: a single threaded pool without synchronization. It reuses the most recently returned object first, which keeps hot objects in cache.
 - **[`static_pool!`]**: declares a process-wide [`Pool`] or a per-thread [`LocalPool`] behind a zero-sized name. Add `#[thread_cache(N)]` to a static [`Pool`] to give each thread a cache of `N` objects in front of the shared queue.
-- **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`RefLocalGuard`], [`RcLocalGuard`], [`StaticGuard`], and [`ThreadLocalGuard`] are aliases for its variants.
+- **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`ShardedRefGuard`], [`ShardedRcGuard`], [`RefLocalGuard`], [`RcLocalGuard`], [`StaticGuard`], and [`ThreadLocalGuard`] are aliases for its variants.
 
 ## Usage
 
@@ -82,6 +83,58 @@ assert_eq!(size_of_val(&shared), size_of::<Vec<u8>>());
 ```
 
 Pools store up to `capacity` objects; objects beyond that are allocated on demand and dropped on return. A capacity of zero disables pooling. Use `get_rc` on a pool wrapped in [`Arc`](alloc::sync::Arc) or [`Rc`](alloc::rc::Rc) for guards that keep the pool alive instead of borrowing it.
+
+## Choosing a pool
+
+| Pool | Shared between threads | Best for |
+| --- | --- | --- |
+| [`LocalPool`] | No | One thread; the fastest pool |
+| [`Pool`] | Yes | Few threads, or `no_std` |
+| [`ShardedPool`] | Yes | Many threads using one pool at the same time |
+| [`static_pool!`] with `LocalPool` | No, one pool per thread | Per-thread pools reachable by name |
+| [`static_pool!`] with `Pool` and `#[thread_cache(N)]` | Yes | Process-wide pools that many threads use |
+
+[`Pool`] keeps every object in one queue. When several threads get and return objects at the same time, they all update the same queue and slow each other down. [`ShardedPool`] splits its capacity into shards, one per CPU by default, and gives every thread a home shard:
+
+- `get` takes an object from the home shard. If the home shard is empty, it searches the other shards, and allocates only when every shard is empty.
+- Dropping a guard stores the object in the home shard, or drops it if the home shard is full.
+
+Threads therefore touch only their own shard most of the time, and objects returned by one thread are still found by the others. The trade-off is that one thread can keep at most `capacity / shard_count` objects stored, and [`ShardedPool::len`] adds up the shards one by one. Use [`ShardedPool::with_shards`] to choose the shard count.
+
+```rust
+# #[cfg(feature = "std")]
+# fn main() {
+use std::thread;
+
+use opool::ShardedPool;
+
+let pool = ShardedPool::new(1024, || Vec::<u8>::with_capacity(4096));
+thread::scope(|scope| {
+    for _ in 0..8 {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                let mut buf = pool.get();
+                buf.extend_from_slice(b"request");
+                buf.clear();
+            }
+        });
+    }
+});
+assert!(pool.len() <= pool.capacity());
+# }
+# #[cfg(not(feature = "std"))]
+# fn main() {}
+```
+
+Get and drop time with 8 threads sharing one pool, on an 8-core AMD EPYC-Rome. The shard count was 8 for every row.
+
+| Pool | 1 thread | 8 threads, 8192 operations in total |
+| --- | --- | --- |
+| [`Pool`] | 19.5 ns | 4.29 ms |
+| [`ShardedPool`] | 17.2 ns | 0.105 ms |
+| [`static_pool!`] with `#[thread_cache(32)]` | 5.6 ns | 0.086 ms |
+
+Run `cargo bench` to measure on your own hardware.
 
 ## Installation
 

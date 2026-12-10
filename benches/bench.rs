@@ -1,5 +1,5 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use opool::{LocalPool, Pool, PoolAllocator, static_pool};
+use opool::{LocalPool, Pool, PoolAllocator, ShardedPool, static_pool};
 
 struct Allocator;
 
@@ -35,6 +35,13 @@ static_pool! {
 fn allocate(c: &mut Criterion) {
     c.bench_function("opool", |b| {
         let pool = Pool::new(1024, Allocator);
+        b.iter(|| {
+            let obj = black_box(pool.get());
+            black_box(obj.capacity())
+        });
+    });
+    c.bench_function("opool_sharded", |b| {
+        let pool = ShardedPool::new(1024, Allocator);
         b.iter(|| {
             let obj = black_box(pool.get());
             black_box(obj.capacity())
@@ -77,6 +84,15 @@ fn allocate_multi(c: &mut Criterion) {
     use rayon::prelude::*;
     c.bench_function("opool_multi", |b| {
         let pool = Pool::new(1024, Allocator);
+        b.iter(|| {
+            (0..8192).into_par_iter().for_each(|_i| {
+                let obj = black_box(pool.get());
+                black_box(obj.capacity());
+            });
+        });
+    });
+    c.bench_function("opool_sharded_multi", |b| {
+        let pool = ShardedPool::new(1024, Allocator);
         b.iter(|| {
             (0..8192).into_par_iter().for_each(|_i| {
                 let obj = black_box(pool.get());

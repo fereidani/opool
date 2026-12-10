@@ -15,7 +15,9 @@ pub type RcGuard<P> = Guard<<P as PoolAllocator>::Item, Arc<Pool<P>>>;
 ///
 /// Objects are stored in a bounded lock-free queue. Getting an object pops a
 /// stored one or allocates a new one; dropping its guard validates, resets,
-/// and stores it again, or drops it when the pool is full.
+/// and stores it again, or drops it when the pool is full. All threads use
+/// the same queue; with the `std` feature, prefer `ShardedPool` when many
+/// threads use the pool at the same time.
 ///
 /// The pool is `Send` and `Sync` only when its allocator and objects allow
 /// it:
