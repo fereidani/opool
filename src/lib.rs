@@ -5,10 +5,12 @@ extern crate alloc;
 
 mod allocator;
 mod concurrent;
+mod global;
 mod guard;
 mod local;
 
 pub use allocator::*;
 pub use concurrent::*;
+pub use global::*;
 pub use guard::*;
 pub use local::*;

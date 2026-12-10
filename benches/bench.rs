@@ -1,5 +1,5 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use opool::{LocalPool, Pool, PoolAllocator};
+use opool::{LocalPool, Pool, PoolAllocator, static_pool};
 
 struct Allocator;
 
@@ -24,6 +24,12 @@ impl PoolAllocator for Allocator {
     }
 }
 
+static_pool! {
+    static STATIC_POOL: Pool<Allocator> = Pool::new(1024, Allocator);
+    static TLS_POOL: LocalPool<Allocator> =
+        const { LocalPool::new_const(1024, Allocator) };
+}
+
 fn allocate(c: &mut Criterion) {
     c.bench_function("opool", |b| {
         let pool = Pool::new(1024, Allocator);
@@ -32,10 +38,22 @@ fn allocate(c: &mut Criterion) {
             black_box(obj.capacity())
         });
     });
+    c.bench_function("opool_static", |b| {
+        b.iter(|| {
+            let obj = black_box(STATIC_POOL.get());
+            black_box(obj.capacity())
+        });
+    });
     c.bench_function("opool_thread_local", |b| {
         let pool = LocalPool::new(1024, Allocator);
         b.iter(|| {
             let obj = black_box(pool.get());
+            black_box(obj.capacity())
+        });
+    });
+    c.bench_function("opool_thread_local_static", |b| {
+        b.iter(|| {
+            let obj = black_box(TLS_POOL.get());
             black_box(obj.capacity())
         });
     });
@@ -54,6 +72,14 @@ fn allocate_multi(c: &mut Criterion) {
         b.iter(|| {
             (0..8192).into_par_iter().for_each(|_i| {
                 let obj = black_box(pool.get());
+                black_box(obj.capacity());
+            });
+        });
+    });
+    c.bench_function("opool_thread_local_static_multi", |b| {
+        b.iter(|| {
+            (0..8192).into_par_iter().for_each(|_i| {
+                let obj = black_box(TLS_POOL.get());
                 black_box(obj.capacity());
             });
         });

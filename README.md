@@ -11,7 +11,7 @@
 [doc-badge]: https://img.shields.io/docsrs/opool?style=for-the-badge
 [doc-url]: https://docs.rs/opool
 
-Opool is a high-performance Rust library that offers concurrent and local object pools. It manages the lifecycle of your objects and reuses them to minimize allocation overhead. Opool supports `no_std` with `alloc` available.
+Opool is a high-performance Rust library that offers concurrent, local, and static object pools. It manages the lifecycle of your objects and reuses them to minimize allocation overhead. Opool supports `no_std` with `alloc` available.
 
 ## Why Use Opool
 
@@ -19,20 +19,22 @@ Opool is a high-performance Rust library that offers concurrent and local object
 - Lock-free design: [`Pool`] uses a lock-free queue and [`LocalPool`] needs no synchronization at all. Neither takes a lock.
 - `no_std` support: only `alloc` is required. Disable the default `std` feature to build on bare-metal targets.
 - Automatic cleanup: guards return objects to their pool when dropped. The pool validates each returned object with [`PoolAllocator::is_valid`] and cleans it with [`PoolAllocator::reset`] before reusing it.
+- Static pools: [`static_pool!`] declares pools reachable from anywhere by name. Their guards carry no pointer to the pool and have a `'static` lifetime.
 
 ## Structures
 
 - **[`PoolAllocator`]**: creates, resets, and validates objects. Closures, function pointers, and [`DefaultAllocator`] implement it too.
 - **[`Pool`]**: a lock-free pool that can be shared between threads.
 - **[`LocalPool`]**: a single threaded pool without synchronization. It reuses the most recently returned object first, which keeps hot objects in cache.
-- **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`RefLocalGuard`], and [`RcLocalGuard`] are aliases for its variants.
+- **[`static_pool!`]**: declares a process-wide [`Pool`] or a per-thread [`LocalPool`] behind a zero-sized name.
+- **[`Guard`]**: the smart pointer returned by every pool. [`RefGuard`], [`RcGuard`], [`RefLocalGuard`], [`RcLocalGuard`], [`StaticGuard`], and [`ThreadLocalGuard`] are aliases for its variants.
 
 ## Usage
 
 Implement [`PoolAllocator`] for your object type, or pass a closure:
 
 ```rust
-use opool::{Guard, LocalPool, Pool, PoolAllocator};
+use opool::{Guard, LocalPool, Pool, PoolAllocator, static_pool};
 
 const BUF_SIZE: usize = 8 * 1024;
 
@@ -66,6 +68,16 @@ drop(buf); // validated, reset, and stored for reuse
 let numbers = LocalPool::new(16, || Vec::<u32>::with_capacity(32));
 let detached: Vec<u32> = Guard::into_inner(numbers.get()); // never returned
 
+// Pools reachable from anywhere by name.
+static_pool! {
+    pub static BUFFERS: Pool<BufAllocator> = Pool::new(64, BufAllocator);
+    pub static SCRATCH: LocalPool<BufAllocator> =
+        const { LocalPool::new_const(16, BufAllocator) };
+}
+
+let shared = BUFFERS.get(); // may move to other threads
+let local = SCRATCH.get(); // stays on this thread, no synchronization
+assert_eq!(size_of_val(&shared), size_of::<Vec<u8>>());
 ```
 
 Pools store up to `capacity` objects; objects beyond that are allocated on demand and dropped on return. A capacity of zero disables pooling. Use `get_rc` on a pool wrapped in [`Arc`](alloc::sync::Arc) or [`Rc`](alloc::rc::Rc) for guards that keep the pool alive instead of borrowing it.
