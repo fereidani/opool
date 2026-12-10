@@ -1,7 +1,7 @@
 use alloc::{fmt, sync::Arc};
 use core::{
     hash::{Hash, Hasher},
-    mem::{forget, MaybeUninit},
+    mem::{MaybeUninit, forget},
     ops::{Deref, DerefMut},
     ptr,
 };

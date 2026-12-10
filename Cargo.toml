@@ -1,7 +1,8 @@
 [package]
 name = "opool"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.85"
 authors = ["Khashayar Fereidani"]
 description = "High-performance, lock-free local and concurrent object pool with automated allocation, cleanup, and verification."
 repository = "https://github.com/fereidani/opool"

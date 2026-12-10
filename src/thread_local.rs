@@ -3,7 +3,7 @@ use core::{
     cell::UnsafeCell,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    mem::{forget, MaybeUninit},
+    mem::{MaybeUninit, forget},
     ops::{Deref, DerefMut},
     ptr,
 };
