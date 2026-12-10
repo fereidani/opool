@@ -204,10 +204,12 @@ impl<'a, P: PoolAllocator<T>, T> Drop for RefLocalGuard<'a, P, T> {
     fn drop(&mut self) {
         let storage = self.pool.storage_mut();
         if self.pool.allocator.is_valid(self.deref()) && storage.len() < storage.capacity() {
-            // Safety: object is not moved and valid for this single move to the pool.
+            // Safety: object is not moved and valid for this single move to the
+            // pool.
             storage.push_back(unsafe { ptr::read(self.obj.as_mut_ptr()) });
         } else {
-            // Safety: object is not moved back to the pool it is safe to drop it in place.
+            // Safety: object is not moved back to the pool it is safe to drop
+            // it in place.
             unsafe {
                 ptr::drop_in_place(self.obj.as_mut_ptr());
             }
@@ -340,10 +342,12 @@ impl<P: PoolAllocator<T>, T> Drop for RcLocalGuard<P, T> {
     fn drop(&mut self) {
         let storage = self.pool.storage_mut();
         if self.pool.allocator.is_valid(self.deref()) && storage.len() < storage.capacity() {
-            // Safety: object is not moved and valid for this single move to the pool.
+            // Safety: object is not moved and valid for this single move to the
+            // pool.
             storage.push_back(unsafe { ptr::read(self.obj.as_mut_ptr()) });
         } else {
-            // Safety: object is not moved back to the pool it is safe to drop it in place.
+            // Safety: object is not moved back to the pool it is safe to drop
+            // it in place.
             unsafe {
                 ptr::drop_in_place(self.obj.as_mut_ptr());
             }
