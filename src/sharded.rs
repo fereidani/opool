@@ -38,8 +38,6 @@ pub struct ShardedPool<P: PoolAllocator> {
     allocator: P,
     // Empty for a zero capacity pool, otherwise a power of two in length.
     shards: Box<[ArrayQueue<P::Item>]>,
-    // `shards.len() - 1`, or 0 when there are no shards.
-    mask: usize,
 }
 
 impl<P: PoolAllocator> ShardedPool<P> {
@@ -66,12 +64,7 @@ impl<P: PoolAllocator> ShardedPool<P> {
         let per_shard = capacity.checked_div(count).unwrap_or(0);
         let shards: Box<[_]> =
             (0..count).map(|_| ArrayQueue::new(per_shard)).collect();
-        let mask = shards.len().saturating_sub(1);
-        Self {
-            allocator,
-            shards,
-            mask,
-        }
+        Self { allocator, shards }
     }
 
     /// Creates a pool with one shard per available CPU, filled with freshly
@@ -175,17 +168,45 @@ impl<P: PoolAllocator> ShardedPool<P> {
     /// Pops from the home shard, then from the others in order.
     #[inline(always)]
     fn try_take(&self) -> Option<P::Item> {
-        let (before, from_home) =
-            self.shards.split_at_checked(thread_index() & self.mask)?;
-        from_home.iter().chain(before).find_map(ArrayQueue::pop)
+        let len = self.shards.len();
+        if len == 0 {
+            return None;
+        }
+        let home_idx = thread_index() & (len - 1);
+        let home = &self.shards[home_idx];
+        if !home.is_empty() {
+            if let Some(obj) = home.pop() {
+                return Some(obj);
+            }
+        }
+        if len == 1 {
+            return None;
+        }
+        self.try_take_other(home_idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_take_other(&self, home_idx: usize) -> Option<P::Item> {
+        let (before, from_home) = self.shards.split_at(home_idx);
+        for shard in from_home[1..].iter().chain(before) {
+            if !shard.is_empty() {
+                if let Some(obj) = shard.pop() {
+                    return Some(obj);
+                }
+            }
+        }
+        None
     }
 
     /// Validates, resets, and stores `obj` in the home shard, or drops it.
     #[inline(always)]
     fn put(&self, mut obj: P::Item) {
-        let Some(home) = self.shards.get(thread_index() & self.mask) else {
+        let len = self.shards.len();
+        if len == 0 {
             return;
-        };
+        }
+        let home = &self.shards[thread_index() & (len - 1)];
         // Skip the reset when the object cannot be stored anyway.
         if home.is_full() || !self.allocator.is_valid(&obj) {
             return;
@@ -230,24 +251,31 @@ fn shard_count(requested: usize, capacity: usize) -> usize {
     wanted.map_or(fitting, |wanted| wanted.min(fitting))
 }
 
-/// Hands out home shard indices to threads in turn.
-static NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Hands out home shard indices to threads in turn (1-based; 0 means unset).
+static NEXT_INDEX: AtomicUsize = AtomicUsize::new(1);
 
 std::thread_local! {
-    static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    static INDEX: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_thread_index() -> usize {
+    let mut fresh = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
+    if fresh == 0 {
+        fresh = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
+    }
+    INDEX.set(fresh);
+    fresh.wrapping_sub(1)
 }
 
 /// Returns the calling thread's index, the same for every sharded pool.
 #[inline(always)]
 fn thread_index() -> usize {
-    // Index 0 is a valid fallback if the cell is unreachable.
-    INDEX
-        .try_with(|index| {
-            index.get().unwrap_or_else(|| {
-                let fresh = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
-                index.set(Some(fresh));
-                fresh
-            })
-        })
-        .unwrap_or(0)
+    let stored = INDEX.get();
+    if stored != 0 {
+        stored.wrapping_sub(1)
+    } else {
+        init_thread_index()
+    }
 }
