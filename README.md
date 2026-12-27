@@ -152,6 +152,10 @@ For `no_std` targets, disable the default features:
 opool = { version = "0.3", default-features = false }
 ```
 
+## Contributing
+
+Before contributing, please read my [contribution rules](https://github.com/fereidani/contribution-rules).
+
 ## License
 
 Opool is licensed under the MIT license. Please see the `LICENSE` file for more details.
